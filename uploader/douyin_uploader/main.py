@@ -366,12 +366,24 @@ class DouYinBaseUploader(BaseVideoUploader):
         await asyncio.sleep(1)
         publish_date_hour = publish_date.strftime("%Y-%m-%d %H:%M")
 
-        await asyncio.sleep(1)
-        await page.locator('.semi-input[placeholder="日期和时间"]').click()
-        await page.keyboard.press("Control+KeyA")
-        await page.keyboard.type(str(publish_date_hour))
-        await page.keyboard.press("Enter")
-        await asyncio.sleep(1)
+        # 抖音只允许未来 2 小时至 14 天内定时。输入越界或组件偶发未接收时，
+        # 页面会静默回落到当前时间；必须原位回读，禁止带错误时间继续发布。
+        schedule_input = page.locator('.semi-input[placeholder="日期和时间"]').first
+        for attempt in range(1, 4):
+            await schedule_input.click()
+            await page.keyboard.press("Control+KeyA")
+            await page.keyboard.type(publish_date_hour)
+            await page.keyboard.press("Enter")
+            await asyncio.sleep(1)
+            actual_value = await schedule_input.input_value()
+            if actual_value == publish_date_hour:
+                return
+            douyin_logger.warning(
+                f"定时时间回读不一致，第 {attempt} 次：{actual_value} != {publish_date_hour}"
+            )
+        raise RuntimeError(
+            f"抖音定时时间未正确写入：{actual_value} != {publish_date_hour}"
+        )
 
     async def fill_title_and_description(self, page: Page, title: str, description: str, tags: list[str] | None = None):
         # 2026-06 抖音发布页 DOM：标题=input[placeholder*=填写作品标题]，描述=div.zone-container[contenteditable]
