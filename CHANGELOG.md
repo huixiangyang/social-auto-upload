@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 依赖锁定
+
+- 补齐 `pyproject.toml` 已声明的 `tinycss2` 及其传递依赖，恢复 `uv sync --locked`。
+
 ### 微信公众号（新增）
 
 - 新增 `sau wechat` 平台：扫码登录、账号检查与图文发布（标题/摘要/作者/独立封面/正文原位置配图）。
