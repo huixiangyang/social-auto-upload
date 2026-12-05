@@ -8,7 +8,7 @@ from uploader.tencent_uploader.main import TencentUploadStalledError, TencentVid
 
 
 class UploadProgressTests(unittest.TestCase):
-    def test_visible_progress_stalls_but_disabled_form_is_not_transport(self):
+    def test_active_transfer_blocks_ready_button_and_form_wait_is_not_transport(self):
         async def scenario():
             async with async_playwright() as playwright:
                 browser = await playwright.chromium.launch(headless=True, channel="chrome")
@@ -17,7 +17,7 @@ class UploadProgressTests(unittest.TestCase):
                 video.save_upload_diagnostic = AsyncMock()
                 await page.set_content('''
                     <div class="media-status-content"><span class="ant-progress-text">60%</span></div>
-                    <div class="form-btns"><button class="weui-desktop-btn_disabled">发表</button></div>
+                    <div class="form-btns"><button>发表</button></div>
                 ''')
                 with self.assertRaises(TencentUploadStalledError):
                     await video.wait_for_upload_complete(page, timeout_seconds=5, stall_timeout_seconds=0.01)
