@@ -198,6 +198,10 @@ sau tencent upload-video --account <account_name> --file videos/demo.mp4 --title
 sau tencent upload-video --account <account_name> --file videos/demo.mp4 --title "示例标题" --desc "示例简介" --draft
 ```
 
+视频号视频上传会记录传输进度与表单等待阶段。媒体区仍在上传且连续 300 秒无进展时，最多重建一次尚未提交的浏览器会话；百分比消失但“取消上传”仍可见时同样计时。100% 且不可取消后按表单等待处理。封面、定时或提交阶段失败不会触发此恢复，结果不明时先到平台核对，不自动重投。
+
+停滞诊断保存到系统临时目录（可通过 `TMPDIR` 指定）；截图遮住输入框、富文本和 iframe，网络诊断不记录请求 URL、正文或 Cookie。
+
 视频号登录和上传依赖浏览器中的登录态。无头模式下如果需要扫码，CLI 会生成临时二维码；需要人工查看页面时可以加 `--headed`。
 
 ## 百家号 CLI 子命令
