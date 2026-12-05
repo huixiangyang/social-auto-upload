@@ -195,3 +195,9 @@ videoFile
 
 # 本地个人使用的浏览器自动化开发 Skill，不随开源仓库发布
 /skills/browser-automation-dev/
+
+# 私有运行产物，不随 fork 发布。
+/logs/
+/tmp/
+/.social-auto-upload/
+/verify_code.txt

@@ -1,5 +1,7 @@
 # social-auto-upload
 
+本分支是 Arc Home 的上游同步候选，以上游 `ea113097bd14` 为基线，仅选择性纳入发布修复。当前分支、取舍和配套切换见 [Arc Home 接入说明](docs/arc-home.md)。
+
 ![Python](https://img.shields.io/badge/Python-3.10--3.12-3776AB?logo=python&logoColor=white)
 ![License](https://img.shields.io/github/license/dreammis/social-auto-upload)
 ![Release](https://img.shields.io/github/v/release/dreammis/social-auto-upload?display_name=tag)

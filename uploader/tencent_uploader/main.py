@@ -913,61 +913,102 @@ class TencentBaseUploader(BaseVideoUploader):
 
     async def submit_publish(self, page: Page) -> None:
         is_draft = getattr(self, "is_draft", False)
-        # 先等待并清理遮罩/弹窗,再等发表按钮出现
-        for wait_round in range(60):
-            await self._dismiss_switch_account_dialog(page)
-            try:
-                await page.evaluate("""() => document.querySelectorAll('.mask, .changeAccount-dialog, .common-dialog').forEach(e => e.remove())""")
-            except Exception:
-                pass
-            publish_btn = page.get_by_role("button", name="发表", exact=True).first if not is_draft else page.get_by_role("button", name="保存草稿").first
-            try:
-                if await publish_btn.count() and await publish_btn.is_visible():
-                    break
-            except Exception:
-                pass
-            await asyncio.sleep(1)
-        else:
-            tencent_logger.warning(_msg("😵", "60s 内未找到可见的发表/草稿按钮，尝试强制继续"))
-        # 点发表/草稿
-        for attempt in range(20):
-            try:
-                if await publish_btn.count():
-                    try:
-                        await publish_btn.click(timeout=4000)
-                    except Exception:
-                        await publish_btn.evaluate("el => el.click()")
-                if is_draft:
-                    await page.wait_for_url("**/post/list**", timeout=5000)
-                    tencent_logger.success(_msg("🥳", "视频草稿保存成功"))
-                else:
-                    # 发表成功后视频号可能跳 /platform（首页）、/post/list 或留在 create 页但按钮消失。
-                    # 综合判断：URL 离开 /post/create 或 发表按钮不再存在。
-                    for _ in range(10):
-                        await asyncio.sleep(1)
-                        cur = page.url
-                        if "/post/create" not in cur:
-                            tencent_logger.success(_msg("🥳", "视频发布成功"))
-                            return
-                        if not await publish_btn.count():
-                            tencent_logger.success(_msg("🥳", "视频发布成功（按钮已消失）"))
-                            return
-                    raise Exception("发表后 10s 页面未变化")
-                return
-            except Exception as exc:
-                current_url = page.url
-                if is_draft and ("post/list" in current_url or "draft" in current_url):
-                    tencent_logger.success(_msg("🥳", "视频草稿保存成功"))
-                    return
-                if (not is_draft) and "/post/create" not in current_url:
-                    tencent_logger.success(_msg("🥳", "视频发布成功"))
-                    return
-                if attempt and attempt % 5 == 0:
-                    tencent_logger.warning(_msg("😵", f"发布仍未完成(第{attempt}次)，异常: {str(exc)[:60]}"))
-                tencent_logger.info(_msg("🏃", "视频正在发布中..."))
-                await asyncio.sleep(1)
-        raise RuntimeError("发布未在预期时间内完成，请检查发布页面")
+        button_name = "保存草稿" if is_draft else "发表"
+        endpoint = "/post/post_draft" if is_draft else "/post/post_create"
+        button = page.get_by_role("button", name=button_name, exact=True).first
+        clip = {"seen": False, "flag": None}
+        receipt = {"done": False, "error": None}
+        response_tasks: set[asyncio.Task] = set()
+        submit_started = False
 
+        async def inspect_response(response, path):
+            try:
+                payload = await response.json()
+            except Exception:
+                if path.endswith(endpoint) and submit_started:
+                    receipt["error"] = "提交回执无法解析，请到平台核对结果，禁止自动重投"
+                return
+            if not isinstance(payload, dict):
+                return
+            if path.endswith("/post/post_clip_video_result"):
+                data = payload.get("data")
+                if isinstance(data, dict):
+                    clip.update(seen=True, flag=data.get("flag"))
+            elif submit_started:
+                if type(payload.get("errCode")) is int and payload["errCode"] == 0:
+                    receipt["done"] = True
+                else:
+                    receipt["error"] = "平台提交未返回成功回执，请到平台核对结果，禁止自动重投"
+
+        def observe_response(response):
+            url = urlsplit(response.url)
+            if (url.hostname != "channels.weixin.qq.com"
+                    or not url.path.endswith(("/post/post_clip_video_result", endpoint))
+                    or response.request.method != "POST"):
+                return
+            # 请求到达时即限定提交边界，不能让先前的异步回执冒充本次成功。
+            if url.path.endswith(endpoint) and not submit_started:
+                return
+            task = asyncio.create_task(inspect_response(response, url.path))
+            response_tasks.add(task)
+            task.add_done_callback(response_tasks.discard)
+
+        page.on("response", observe_response)
+        try:
+            await self._dismiss_switch_account_dialog(page)
+            await button.wait_for(state="visible", timeout=60000)
+            started = time.monotonic()
+            while True:
+                if clip["flag"] in {3, 4}:
+                    raise RuntimeError(f"平台视频切片失败，flag={clip['flag']}，尚未提交")
+                css = await button.get_attribute("class") or ""
+                ready = not await button.is_disabled() and "weui-desktop-btn_disabled" not in css
+                elapsed = time.monotonic() - started
+                if ready and (clip["flag"] == 1 or not clip["seen"] and elapsed >= 10):
+                    break
+                if elapsed >= 600:
+                    await self.save_upload_diagnostic(page, {"phase": "waiting_for_submit", "clip_flag": clip["flag"]})
+                    raise RuntimeError("发表表单或服务端切片 600 秒内未就绪，尚未提交")
+                await page.wait_for_timeout(500)
+
+            # 预检可点击性后只执行一次真实提交；断线不能触发第二次点击。
+            await button.click(trial=True, timeout=5000)
+            submit_started = True
+            await button.click(timeout=5000, no_wait_after=True)
+            deadline = time.monotonic() + 180
+            verification_checked = False
+            original_prompt_handled = False
+            while True:
+                if receipt["done"]:
+                    tencent_logger.success("平台已确认保存草稿" if is_draft else "平台已确认收稿")
+                    return
+                if receipt["error"]:
+                    raise RuntimeError(receipt["error"])
+                if time.monotonic() >= deadline:
+                    await self.save_upload_diagnostic(page, {"phase": "submit_uncertain"})
+                    raise RuntimeError(f"单次点击{button_name}后 180 秒无成功回执，请到平台核对，禁止自动重投")
+                # 页面跳转、按钮消失都不等于平台收稿，必须等待本次提交接口的成功回执。
+                if not is_draft and not original_prompt_handled:
+                    prompt = page.locator("div.weui-desktop-dialog__wrp:visible").filter(
+                        has_text="声明原创的视频有机会获得广告分成").first
+                    if await prompt.count() and await prompt.is_visible():
+                        original_prompt_handled = True
+                        await prompt.get_by_role("button", name="直接发表", exact=True).click(timeout=5000)
+                        tencent_logger.info("已确认直接发表，不额外声明原创")
+                if not verification_checked:
+                    dialog = page.locator("div.weui-desktop-dialog__wrp:visible").filter(has_text="实名验证").first
+                    if await dialog.count() and await dialog.is_visible():
+                        verification_checked = True
+                        await self.wait_for_realtime_verification(page)
+                await page.wait_for_timeout(1000)
+        finally:
+            page.remove_listener("response", observe_response)
+            # 任务结束时回收本次响应处理，不让它继续引用已关闭的页面。
+            pending = list(response_tasks)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
 class TencentVideo(TencentBaseUploader):
     def __init__(
@@ -1024,42 +1065,45 @@ class TencentVideo(TencentBaseUploader):
         await page.get_by_role("button", name="删除", exact=True).click()
         await self.upload_video_file(page, self.file_path)
 
-    async def open_thumbnail_dialog(self, page: Page, selectors: list[str], dialog_titles: list[str]):
-        for selector in selectors:
-            cover_entry = page.locator(selector).first
-            try:
-                if not await cover_entry.count():
-                    continue
-                await cover_entry.wait_for(state="visible", timeout=3000)
-                await cover_entry.click()
-                await page.wait_for_timeout(500)
-                break
-            except Exception:
-                continue
-
-        for title in dialog_titles:
-            cover_dialog = page.locator("div.weui-desktop-dialog").filter(has_text=title).first
-            if await cover_dialog.count():
-                return cover_dialog
+    async def find_visible_dialog_by_title(self, page: Page, title: str):
+        """按弹窗自己的直接标题定位，排除外层弹窗中的隐藏嵌套节点。"""
+        dialogs = page.locator(
+            "div.weui-desktop-dialog__wrp:visible > div.weui-desktop-dialog"
+        )
+        for index in range(await dialogs.count()):
+            dialog = dialogs.nth(index)
+            title_node = dialog.locator(
+                ":scope > div.weui-desktop-dialog__hd > h3.weui-desktop-dialog__title"
+            )
+            if await title_node.count() and (await title_node.inner_text()).strip() == title:
+                return dialog
         return None
 
+
+    async def open_thumbnail_dialog(self, page: Page, selectors: list[str], dialog_titles: list[str]):
+        for selector in selectors:
+            cover_entry = page.locator(f"{selector}:visible").first
+            if await cover_entry.count():
+                await cover_entry.click(timeout=5000)
+                break
+        else:
+            raise RuntimeError("未找到当前可见的封面编辑入口，停止投稿")
+        for _ in range(10):
+            for title in dialog_titles:
+                dialog = await self.find_visible_dialog_by_title(page, title)
+                if dialog is not None:
+                    return dialog
+            await page.wait_for_timeout(500)
+        raise RuntimeError("封面编辑弹窗未就绪，停止投稿")
     async def confirm_thumbnail_crop(self, page: Page) -> None:
-        crop_dialog = page.locator("div.weui-desktop-dialog").filter(has_text="裁剪封面图").first
-        if not await crop_dialog.count():
+        crop_dialog = await self.find_visible_dialog_by_title(page, "裁剪封面图")
+        if crop_dialog is None:
             return
-
-        try:
-            await crop_dialog.wait_for(state="visible", timeout=10000)
-            crop_confirm_button = crop_dialog.locator(
-                'div.weui-desktop-dialog__ft button.weui-desktop-btn_primary:has-text("确定")'
-            ).first
-            if await crop_confirm_button.count():
-                await crop_confirm_button.wait_for(state="visible", timeout=5000)
-                await crop_confirm_button.click()
-                await page.wait_for_timeout(1000)
-        except Exception as exc:
-            tencent_logger.warning(_msg("😵", f"封面裁剪确认时出错，小人继续尝试保存主弹窗: {exc}"))
-
+        confirm = crop_dialog.locator(
+            'div.weui-desktop-dialog__ft button.weui-desktop-btn_primary:has-text("确定")'
+        ).first
+        await confirm.click(timeout=10000)
+        await crop_dialog.wait_for(state="hidden", timeout=10000)
     async def upload_thumbnail_in_dialog(self, page: Page, cover_dialog, thumbnail_path: str) -> None:
         await cover_dialog.wait_for(state="visible", timeout=5000)
         file_input = cover_dialog.locator('.single-cover-uploader-wrap input[type="file"]').first
@@ -1067,31 +1111,25 @@ class TencentVideo(TencentBaseUploader):
         await file_input.set_input_files(thumbnail_path)
         await page.wait_for_timeout(2000)
 
+        # 4:3 横版封面上传后会额外打开裁剪弹窗。先确认裁剪，
+        # 否则主弹窗的“确认”被遮挡，旧逻辑会静默回退到视频帧。
+        await self.confirm_thumbnail_crop(page)
+
         confirm_button = cover_dialog.locator(
             'div.weui-desktop-dialog__ft button.weui-desktop-btn_primary:has-text("确认")'
         ).first
         await confirm_button.wait_for(state="visible", timeout=10000)
         await confirm_button.click()
+        await cover_dialog.wait_for(state="hidden", timeout=10000)
 
     async def set_single_thumbnail(
-        self,
-        page: Page,
-        thumbnail_path: str,
-        selectors: list[str],
-        dialog_titles: list[str],
-        label: str,
+        self, page: Page, thumbnail_path: str, selectors: list[str],
+        dialog_titles: list[str], label: str,
     ) -> None:
         cover_dialog = await self.open_thumbnail_dialog(page, selectors, dialog_titles)
-        if not cover_dialog:
-            tencent_logger.info(_msg("🧍", f"当前页面没有出现{label}封面编辑弹窗，小人先跳过"))
-            return
-
-        try:
-            await self.upload_thumbnail_in_dialog(page, cover_dialog, thumbnail_path)
-            tencent_logger.success(_msg("🥳", f"{label}封面已经设置完成"))
-        except Exception as exc:
-            tencent_logger.warning(_msg("😵", f"{label}封面设置失败，这次先跳过: {exc}"))
-
+        # 指定封面失败必须停止；不能静默使用平台随机抽帧。
+        await self.upload_thumbnail_in_dialog(page, cover_dialog, thumbnail_path)
+        tencent_logger.success(f"{label}封面已经设置完成")
     async def set_thumbnail(self, page: Page) -> None:
         if not self.thumbnail_landscape_path and not self.thumbnail_portrait_path:
             return
@@ -1111,13 +1149,34 @@ class TencentVideo(TencentBaseUploader):
         ]
 
         if self.thumbnail_landscape_path:
-            await self.set_single_thumbnail(
-                page,
-                self.thumbnail_landscape_path,
-                landscape_selectors,
-                ["编辑视频号动态封面", "编辑动态封面", "编辑封面"],
-                "4:3 横版",
+            landscape_entry_count = sum(
+                [
+                    await page.locator(f"{selector}:visible").count()
+                    for selector in landscape_selectors
+                ]
             )
+            portrait_entry_count = sum(
+                [
+                    await page.locator(f"{selector}:visible").count()
+                    for selector in portrait_selectors
+                ]
+            )
+            if landscape_entry_count:
+                await self.set_single_thumbnail(
+                    page,
+                    self.thumbnail_landscape_path,
+                    landscape_selectors,
+                    ["编辑视频号动态封面", "编辑动态封面", "编辑封面"],
+                    "4:3 横版",
+                )
+            elif portrait_entry_count and self.thumbnail_portrait_path:
+                # 2026-09 新版竖屏发布页只提供一张“个人主页和分享卡片(3:4)”封面，
+                # 不再显示独立 4:3 入口；该布局必须由下面的 3:4 封面统一覆盖。
+                tencent_logger.info(
+                    _msg("🖼️", "当前竖屏发布页采用单一 3:4 封面，不再单独设置 4:3")
+                )
+            else:
+                raise RuntimeError("当前页面无法使用指定的横版封面；单封面布局需提供 3:4 竖版封面")
         if self.thumbnail_portrait_path:
             await self.set_single_thumbnail(
                 page,
