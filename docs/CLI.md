@@ -198,6 +198,8 @@ sau tencent upload-video --account <account_name> --file videos/demo.mp4 --title
 sau tencent upload-video --account <account_name> --file videos/demo.mp4 --title "示例标题" --desc "示例简介" --draft
 ```
 
+视频号定时会分别选择小时和分钟，并回读完整 `HH:MM`；控件未接受指定时间时停止，不按整点继续发表。
+
 视频号登录和上传依赖浏览器中的登录态。无头模式下如果需要扫码，CLI 会生成临时二维码；需要人工查看页面时可以加 `--headed`。
 
 ## 百家号 CLI 子命令

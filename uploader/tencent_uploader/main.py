@@ -567,11 +567,25 @@ class TencentBaseUploader(BaseVideoUploader):
                 await element.click()
                 break
 
-        await page.click('input[placeholder="请选择时间"]')
-        await page.keyboard.press("Control+KeyA")
-        await page.keyboard.type(publish_date.strftime("%H"))
-        await page.keyboard.press("Enter")  # 确认小时并关闭时间下拉
-        await page.wait_for_timeout(500)
+        time_input = page.locator('input[placeholder="请选择时间"]').first
+        await time_input.click()
+        hour = publish_date.strftime("%H")
+        minute = publish_date.strftime("%M")
+        hour_panel = page.locator("ol.weui-desktop-picker__time__hour").first
+        minute_panel = page.locator("ol.weui-desktop-picker__time__minute").first
+        await hour_panel.get_by_text(hour, exact=True).click()
+        await minute_panel.get_by_text(minute, exact=True).click()
+
+        # 不能只校验小时。腾讯时间控件默认分钟为 00，漏选分钟会让 13:30 静默落成 13:00。
+        expected_time = publish_date.strftime("%H:%M")
+        for _ in range(20):
+            if await time_input.input_value() == expected_time:
+                break
+            await page.wait_for_timeout(100)
+        else:
+            raise RuntimeError(
+                f"视频号定时时间写入失败，期望 {expected_time}，实际 {await time_input.input_value()}"
+            )
         # 收起时间选择浮层：直接点描述区可能被 weui-desktop-dialog 遮挡，做容错
         try:
             await page.locator("div.input-editor").click(timeout=5000)
