@@ -875,7 +875,7 @@ class TencentBaseUploader(BaseVideoUploader):
             if await publish_button.count():
                 css = await publish_button.get_attribute("class") or ""
                 enabled = not await publish_button.is_disabled() and "weui-desktop-btn_disabled" not in css
-            if enabled:
+            if enabled and not upload_active:
                 tencent_logger.info("视频上传完成，发表表单已就绪")
                 return
             errors = [text for text in await page.locator("div.status-msg.error:visible").all_inner_texts() if text.strip()]
